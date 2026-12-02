@@ -105,12 +105,14 @@ def fake_agent(cwd, prompt, profile, logdir):
 W.run_agent_host = fake_agent
 claims = []
 live = set()  # roadmaps some other worker holds `progress-report/<roadmap>` on
+whole_round = [False]  # a worker that predates the per-roadmap claims holds the bare `progress` key
 taken = set()  # …and those taken between this round's listing and its exchange of claims
 w = SimpleNamespace(cfg=SimpleNamespace(state=STATE, checkout=TMP / "checkout", logdir=LOGS),
                     counters=Counters(SimpleNamespace(state=STATE)),
                     claims=SimpleNamespace(
                         begin_global_work=lambda key: claims.append(key) or 0,
                         live_under=lambda prefix: set(live),
+                        held_elsewhere=lambda key: key == "progress" and whole_round[0],
                         narrow_global_work=lambda key: claims.append(key) or int(key.split("/")[1] in live | taken),
                         release=lambda: claims.append("release")))
 opts = SimpleNamespace(work_model="opus", agent_name="claude")
@@ -163,8 +165,8 @@ check("a failed check gets exactly one repair pass, told what failed",
 land = json.loads(paths.landing.read_text())
 check("the opened pull request is handed to the shepherd", land["prs"]["777"]["area"] == "A", land)
 check("…and the error streak is reset", w.counters.read("progress-err") == 0)
-check("the round chose under `progress` and wrote under `progress-report/A`, released after",
-      claims[-3:] == ["progress", "progress-report/A", "release"], claims)
+check("the round chose under `progress-choose` and wrote under `progress-report/A`, released after",
+      claims[-3:] == ["progress-choose", "progress-report/A", "release"], claims)
 
 # 3) A check that still fails after the repair pass.
 agent_runs.clear()
@@ -224,14 +226,40 @@ check("a roadmap claimed while this round was choosing is left to its writer",
       and claims[-2:] == ["progress-report/A", "release"], (repr(exc), claims[-3:]))
 taken.clear()
 
-# 9) MAX_OPEN reports still landing.
+# 9) A worker holds `progress` for its whole round: its choice is planned first, then set aside.
+whole_round[0] = True
+drafts[:] = ["good"]
+before = len([c for c in calls() if c[0] == "plan"])
+rc, exc = run()
+plans = [c for c in calls() if c[0] == "plan"][before:]
+check("a whole-round `progress` lease does not stop the round, which writes the next roadmap",
+      rc == 0 and len(plans) == 2 and "--skip-area" not in plans[0]
+      and plans[1][plans[1].index("--skip-area") + 1] == "A" and claims[-3:] == ["progress-choose", "progress-report/B", "release"],
+      (repr(exc), plans, claims[-3:]))
+live.add("A")
+drafts[:] = ["good"]
+rc, exc = run()
+plans = [c for c in calls() if c[0] == "plan"][before + 2:]
+check("…and its choice is planned without the per-roadmap claims it cannot see",
+      rc == 0 and "--skip-area" not in plans[0] and plans[1].count("--skip-area") == 1 and claims[-2] == "progress-report/B",
+      (repr(exc), plans))
+live.clear()
+os.environ["FAKE_MODE"] = "notdue"
+before = len([c for c in calls() if c[0] == "plan"])
+rc, exc = run()
+check("…and with nothing qualifying the one plan is the round's answer",
+      isinstance(exc, NoProgress) and len([c for c in calls() if c[0] == "plan"]) == before + 1, repr(exc))
+os.environ["FAKE_MODE"] = ""
+whole_round[0] = False
+
+# 10) MAX_OPEN reports still landing.
 before = len(calls())
 open_now[:] = list(range(R.MAX_OPEN))
 rc, exc = run()
 check("with MAX_OPEN reports landing nothing is planned, and no claim is taken",
       isinstance(exc, NoProgress) and len(calls()) == before and claims[-1] == "release", (repr(exc), claims[-2:]))
-check("every plan ran under the progress claim, released after", claims.count("progress") == 9
-      and claims.count("release") == 9, claims)
+check("every plan ran under the choosing claim, released after", claims.count("progress-choose") == 12
+      and claims.count("release") == 12 and "progress" not in claims, claims)
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} failure(s)")
 sys.exit(1 if fails else 0)

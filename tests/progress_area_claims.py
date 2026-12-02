@@ -138,9 +138,14 @@ os.environ.update({k: env[k] for k in ("CLAIM_GITDIR_BASE", "GIT_CONFIG_COUNT", 
 claims = tc.round.Claims(cfg, ctx)
 check("live_under names the roadmaps with an unexpired lease", claims.live_under("progress-report") == {"Alpha"},
       claims.live_under("progress-report"))
+check("held_elsewhere: another worker's unexpired lease, and neither an expired, an absent nor this worker's own",
+      claims.held_elsewhere("progress") and not claims.held_elsewhere("progress-report/Beta")
+      and not claims.held_elsewhere("progress-choose")
+      and not tc.round.Claims(types.SimpleNamespace(wid="worker-B"), ctx).held_elsewhere("progress"))
 tc.round.claims_repo = lambda: "alice/unreachable"
 os.environ["GIT_CONFIG_KEY_0"] = f"url.file://{TMP}/absent.git.insteadOf"
 os.environ["GIT_CONFIG_VALUE_0"] = "https://github.com/alice/unreachable"
+check("…and a namespace that cannot be read holds nothing elsewhere", not claims.held_elsewhere("progress"))
 check("…and none at all for a namespace with no lease under the prefix or that cannot be listed",
       claims.live_under("progress-report") in (set(), None), claims.live_under("progress-report"))
 

@@ -2846,6 +2846,11 @@ def _progress_failed(w, area: str | None = None) -> None:
 # The claims a report is written under are `progress-report/<roadmap>`. They cannot live under
 # `progress/`: the namespace is git refs, and a ref `progress` and a ref `progress/X` cannot both exist.
 PROGRESS_REPORT_CLAIMS = "progress-report"
+# Choosing is serialized on its own key. A worker that predates the per-roadmap claims holds the bare
+# `progress` key from its plan to its pull request; such a lease does not stop this round, which sets
+# aside the roadmap that worker's planner would have named.
+PROGRESS_CHOOSE_CLAIM = "progress-choose"
+PROGRESS_WHOLE_ROUND_CLAIM = "progress"
 # A roadmap name that can stand in a claim key (scripts/claim.sh require_key, without `/`).
 _PROGRESS_AREA_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
@@ -2869,12 +2874,12 @@ def _do_progress_threshold(w, opts) -> int | None:
         if acted:
             return 0
         raise NoProgress(f"progress: {len(open_prs)} report(s) still landing; not writing another until one lands")
-    # The claim on the bare key (a GitHub lease) covers choosing only: once the planner has named a
-    # roadmap the round exchanges it for `progress-report/<roadmap>` and writes under that, so the next
-    # worker chooses meanwhile, among the roadmaps nobody is writing. Seeing reports land above needs
-    # no claim, and most rounds end at the plan.
-    if w.claims.begin_global_work("progress") == 1:
-        log("progress: another worker holds the progress claim — not planning (COOP dedup)")
+    # The choosing claim (a GitHub lease) covers choosing only: once the planner has named a roadmap
+    # the round exchanges it for `progress-report/<roadmap>` and writes under that, so the next worker
+    # chooses meanwhile, among the roadmaps nobody is writing. Seeing reports land above needs no
+    # claim, and most rounds end at the plan.
+    if w.claims.begin_global_work(PROGRESS_CHOOSE_CLAIM) == 1:
+        log("progress: another worker is choosing a roadmap — not planning (COOP dedup)")
         return 0 if acted else None
     try:
         return _progress_plan_and_write(w, opts, acted)
@@ -2905,14 +2910,30 @@ def _progress_plan_and_write(w, opts, acted: bool) -> int | None:
     #    Set aside: the roadmaps another worker is writing (a live `progress-report/<roadmap>` claim) and
     #    those whose report failed here lately. A namespace that cannot be read sets none aside; the
     #    exchange of claims below still keeps two workers off one roadmap.
-    aside = sorted((w.claims.live_under(PROGRESS_REPORT_CLAIMS) or set()) | set(rep.failed_areas(state)))
+    def plan_without(skipped):
+        plan_file.unlink(missing_ok=True)
+        return _progress_tool(
+            w, "plan", "--roadmap-dir", str(roadmap_dir), "--code-dir", str(w.cfg.checkout), "--strategy", "threshold",
+            "--table", str(paths.table), "--label-cache", str(paths.labels), "--out", str(plan_file),
+            *(arg for a in skipped for arg in ("--skip-area", a)), capture=True, env=denv,
+        )
+
+    aside = (w.claims.live_under(PROGRESS_REPORT_CLAIMS) or set()) | set(rep.failed_areas(state))
+    proc = None
+    if w.claims.held_elsewhere(PROGRESS_WHOLE_ROUND_CLAIM):
+        # That worker's planner knows nothing of the per-roadmap claims, so its choice is the plan
+        # with only this worker's failures set aside. A guess: the gate lands one of two reports for a
+        # roadmap and retires the other.
+        proc = plan_without(sorted(rep.failed_areas(state)))
+        if proc.returncode == 0:
+            presumed = json.loads(plan_file.read_text())["roadmap"]
+            log(f"progress: a worker holds `{PROGRESS_WHOLE_ROUND_CLAIM}` for its whole round; taking it to be writing {presumed}")
+            aside, proc = aside | {presumed}, None
+    aside = sorted(aside)
     if aside:
         log(f"progress: set aside this round: {', '.join(aside)}")
-    proc = _progress_tool(
-        w, "plan", "--roadmap-dir", str(roadmap_dir), "--code-dir", str(w.cfg.checkout), "--strategy", "threshold",
-        "--table", str(paths.table), "--label-cache", str(paths.labels), "--out", str(plan_file),
-        *(arg for a in aside for arg in ("--skip-area", a)), capture=True, env=denv,
-    )
+    if proc is None:
+        proc = plan_without(aside)
     if proc.returncode == EX_NOPROGRESS:
         scan = rep.record_scan(state, roadmap_dir, reason=((proc.stderr or "").strip().splitlines() or [""])[-1])
         w.counters.write("progress-err", 0)
@@ -2928,7 +2949,7 @@ def _progress_plan_and_write(w, opts, acted: bool) -> int | None:
     log(f"progress: {plan.get('reason')}")
     log(f"progress: {plan['roadmap']} — {len(plan['prs'])} PR(s), {plan['from_sha'][:7]}..{plan['to_sha'][:7]}")
     area = plan["roadmap"]
-    # A name that cannot be a claim key keeps the bare claim for the whole round, as before.
+    # A name that cannot be a claim key is written under the choosing claim, held for the whole round.
     if _PROGRESS_AREA_KEY.fullmatch(area) and w.claims.narrow_global_work(f"{PROGRESS_REPORT_CLAIMS}/{area}") == 1:
         raise NoProgress(f"progress: another worker is writing {area}'s report; it is set aside next round")
 
