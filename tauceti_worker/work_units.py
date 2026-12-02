@@ -2832,10 +2832,22 @@ def _progress_write(w, opts, roadmap_dir: Path) -> int | None:
     return 0
 
 
-def _progress_failed(w) -> None:
-    """Count a failed progress round and when it failed; reporting.err_backoff waits it out."""
+def _progress_failed(w, area: str | None = None) -> None:
+    """Count a failed progress round and when it failed; reporting.err_backoff waits it out. A failure
+    after the planner chose `area` also sets that roadmap aside for a while (reporting.failed_areas)."""
     w.counters.incr("progress-err")
     w.counters.write("progress-err-ts", int(time.time()))
+    if area:
+        from . import reporting as rep
+
+        rep.record_area_failed(w.cfg.state, area)
+
+
+# The claims a report is written under are `progress-report/<roadmap>`. They cannot live under
+# `progress/`: the namespace is git refs, and a ref `progress` and a ref `progress/X` cannot both exist.
+PROGRESS_REPORT_CLAIMS = "progress-report"
+# A roadmap name that can stand in a claim key (scripts/claim.sh require_key, without `/`).
+_PROGRESS_AREA_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def _do_progress_threshold(w, opts) -> int | None:
@@ -2857,8 +2869,10 @@ def _do_progress_threshold(w, opts) -> int | None:
         if acted:
             return 0
         raise NoProgress(f"progress: {len(open_prs)} report(s) still landing; not writing another until one lands")
-    # The claim (a GitHub lease) covers choosing and writing, so two workers never write the same
-    # report; seeing reports land above needs none, and most rounds end at the plan.
+    # The claim on the bare key (a GitHub lease) covers choosing only: once the planner has named a
+    # roadmap the round exchanges it for `progress-report/<roadmap>` and writes under that, so the next
+    # worker chooses meanwhile, among the roadmaps nobody is writing. Seeing reports land above needs
+    # no claim, and most rounds end at the plan.
     if w.claims.begin_global_work("progress") == 1:
         log("progress: another worker holds the progress claim — not planning (COOP dedup)")
         return 0 if acted else None
@@ -2888,10 +2902,16 @@ def _progress_plan_and_write(w, opts, acted: bool) -> int | None:
 
     # 1) The decision, from fresh clones. Nothing qualifying is not a failure: the table says when
     #    something will, and the survey's due-check sleeps until then.
+    #    Set aside: the roadmaps another worker is writing (a live `progress-report/<roadmap>` claim) and
+    #    those whose report failed here lately. A namespace that cannot be read sets none aside; the
+    #    exchange of claims below still keeps two workers off one roadmap.
+    aside = sorted((w.claims.live_under(PROGRESS_REPORT_CLAIMS) or set()) | set(rep.failed_areas(state)))
+    if aside:
+        log(f"progress: set aside this round: {', '.join(aside)}")
     proc = _progress_tool(
         w, "plan", "--roadmap-dir", str(roadmap_dir), "--code-dir", str(w.cfg.checkout), "--strategy", "threshold",
-        "--table", str(paths.table), "--label-cache", str(paths.labels), "--out", str(plan_file), capture=True,
-        env=denv,
+        "--table", str(paths.table), "--label-cache", str(paths.labels), "--out", str(plan_file),
+        *(arg for a in aside for arg in ("--skip-area", a)), capture=True, env=denv,
     )
     if proc.returncode == EX_NOPROGRESS:
         scan = rep.record_scan(state, roadmap_dir, reason=((proc.stderr or "").strip().splitlines() or [""])[-1])
@@ -2907,6 +2927,10 @@ def _progress_plan_and_write(w, opts, acted: bool) -> int | None:
     rep.record_scan(state, roadmap_dir, reason=plan.get("reason") or "")
     log(f"progress: {plan.get('reason')}")
     log(f"progress: {plan['roadmap']} — {len(plan['prs'])} PR(s), {plan['from_sha'][:7]}..{plan['to_sha'][:7]}")
+    area = plan["roadmap"]
+    # A name that cannot be a claim key keeps the bare claim for the whole round, as before.
+    if _PROGRESS_AREA_KEY.fullmatch(area) and w.claims.narrow_global_work(f"{PROGRESS_REPORT_CLAIMS}/{area}") == 1:
+        raise NoProgress(f"progress: another worker is writing {area}'s report; it is set aside next round")
 
     # 2) Ground truth. `facts` refuses a window whose declarations it could not read (a documentation
     #    deploy mid-run, TauCetiProgress#18); that is a failed round, waited out, never an empty report.
@@ -2915,7 +2939,7 @@ def _progress_plan_and_write(w, opts, acted: bool) -> int | None:
         capture=True, timeout=3600, env=denv,
     )
     if proc.returncode != 0:
-        _progress_failed(w)
+        _progress_failed(w, area)
         raise Die(_progress_tool_failed(w, "facts", proc))
 
     # 3) The prose. TauCetiProgress's prompt, plus this worker's two additions: the library's source at
@@ -2928,7 +2952,7 @@ def _progress_plan_and_write(w, opts, acted: bool) -> int | None:
     check_script = rep.write_check_script(work, check_argv, {"TAUCETI_DOCS_CACHE": denv["TAUCETI_DOCS_CACHE"]})
     proc = _progress_tool(w, "prompt", "progress", capture=True)
     if proc.returncode != 0 or not proc.stdout.strip():
-        _progress_failed(w)
+        _progress_failed(w, area)
         raise Die(_progress_tool_failed(w, "prompt", proc))
     prompt_file = work / "progress-prompt.md"
     prompt_file.write_text(proc.stdout + rep.addendum(check_script, source), encoding="utf-8")
@@ -2944,7 +2968,7 @@ def _progress_plan_and_write(w, opts, acted: bool) -> int | None:
     )
     rc = run_agent_host(work, prompt, opts.work_model, w.cfg.logdir)
     if rc != 0:
-        _progress_failed(w)
+        _progress_failed(w, area)
         raise Die(f"the writing agent exited {rc}")
 
     def check():
@@ -2952,7 +2976,7 @@ def _progress_plan_and_write(w, opts, acted: bool) -> int | None:
 
     for f in (status_body, section_body):
         if not f.is_file() or not f.read_text().strip():
-            _progress_failed(w)
+            _progress_failed(w, area)
             raise Die(f"the agent did not write {f.name}")
     proc = check()
     if proc.returncode != 0:
@@ -2963,7 +2987,7 @@ def _progress_plan_and_write(w, opts, acted: bool) -> int | None:
         )
         proc = check() if rc == 0 else proc
     if proc.returncode != 0:
-        _progress_failed(w)
+        _progress_failed(w, area)
         raise Die(_progress_tool_failed(w, "check", proc))
     for line in (proc.stdout or "").splitlines():
         if line.startswith(("WARN", "status prose", "section")):
@@ -2979,7 +3003,7 @@ def _progress_plan_and_write(w, opts, acted: bool) -> int | None:
     )
     gate_mod.current().record(adm, gate_mod.Outcome.from_process(proc, ok=proc.returncode in (0, EX_NOPROGRESS)))
     if proc.returncode not in (0, EX_NOPROGRESS):
-        _progress_failed(w)
+        _progress_failed(w, area)
         raise Die(_progress_tool_failed(w, "apply", proc))
     out = ((proc.stdout or "") + (proc.stderr or "")).strip()
     log(out[:600])
@@ -2990,6 +3014,7 @@ def _progress_plan_and_write(w, opts, acted: bool) -> int | None:
         n = int(urls[-1])
         rep.record_opened(state, n, plan, f"https://github.com/{ROADMAP}/pull/{n}")
     w.counters.write("progress-err", 0)
+    rep.record_area_written(state, area)
     return 0
 
 

@@ -57,6 +57,10 @@ ADOPT_AFTER = 8 * 3600
 MAX_REGATES = 2
 ERR_BACKOFF_BASE = 15 * 60
 ERR_BACKOFF_MAX = 6 * 3600
+# How long a roadmap whose report failed here twice running is left to other roadmaps. The planner picks by rank,
+# so without this a report that fails for its own reasons is picked again every round: on 2026-11-26
+# a 41-sub-roadmap umbrella over the renderer's cap was chosen thirteen times in one slot.
+AREA_FAIL_COOLDOWN = 6 * 3600
 RED = {"failure", "timed_out", "startup_failure"}
 INCIDENT = "progress-stuck"
 
@@ -107,6 +111,7 @@ class Paths:
         self.labels = self.dir / "labels.json"  # the planner's label cache
         self.scan = self.dir / "scan.json"  # what the last plan was made against, and what it found
         self.landing = self.dir / "landing.json"  # our open reports and what has been done for each
+        self.failed = self.dir / "failed.json"  # roadmap -> when its report last failed here
         self.probe = state / "cache" / "progress-probe.json"
         # TauCetiProgress's documentation cache, private to this worker and emptied at the start of every
         # plan. The default is one directory in /tmp for every process on the host, kept an hour per
@@ -127,6 +132,32 @@ def fresh_docs_cache(state: Path) -> None:
     import shutil
 
     shutil.rmtree(Paths(state).docs_cache, ignore_errors=True)
+
+
+def _recent_failures(state: Path) -> dict:
+    """`{roadmap: [n, at]}`: reports that failed here `n` times running, the last less than
+    AREA_FAIL_COOLDOWN ago."""
+    return {a: v for a, v in _read(Paths(state).failed).items()
+            if isinstance(v, list) and len(v) == 2 and all(isinstance(x, int | float) for x in v)
+            and 0 <= _now() - v[1] < AREA_FAIL_COOLDOWN}
+
+
+def failed_areas(state: Path) -> list[str]:
+    """The roadmaps to leave alone for now: two failures running. One is usually the round's own
+    trouble (a documentation deploy under `facts`, GitHub under `apply`) and says nothing of the
+    roadmap."""
+    return sorted(a for a, (n, _at) in _recent_failures(state).items() if n >= 2)
+
+
+def record_area_failed(state: Path, area: str) -> None:
+    recent = _recent_failures(state)
+    _write(Paths(state).failed, {**recent, area: [recent.get(area, [0, 0])[0] + 1, _now()]})
+
+
+def record_area_written(state: Path, area: str) -> None:
+    recent = _recent_failures(state)
+    if recent.pop(area, None) is not None:
+        _write(Paths(state).failed, recent)
 
 
 # ----------------------------------------------------------------------------- when to plan
