@@ -943,7 +943,11 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
     before = mark(keys) if mark else {key: w.counters.read(key) for key in keys}
     started = time.time()
 
+    failures = _progress_area_failures(w) if stage == "progress" else None
+
     def give_back():
+        if failures is not None:
+            _progress_area_failures(w, failures)
         if mark:
             w.counters.give_back(before)
             return
@@ -2832,6 +2836,22 @@ def _progress_write(w, opts, roadmap_dir: Path) -> int | None:
     return 0
 
 
+def _progress_area_failures(w, restore: dict | None = None) -> dict | None:
+    """This worker's per-roadmap failure record (reporting.Paths.failed), read, or put back as it was
+    read. None for a worker with no state directory."""
+    state = getattr(getattr(w, "cfg", None), "state", None)
+    if state is None:
+        return None
+    from . import reporting as rep
+
+    path = rep.Paths(state).failed
+    if restore is None:
+        return rep._read(path)
+    if restore != rep._read(path):
+        rep._write(path, restore)
+    return restore
+
+
 def _progress_failed(w, area: str | None = None) -> None:
     """Count a failed progress round and when it failed; reporting.err_backoff waits it out. A failure
     after the planner chose `area` also sets that roadmap aside for a while (reporting.failed_areas)."""
@@ -2851,6 +2871,7 @@ PROGRESS_REPORT_CLAIMS = "progress-report"
 # aside the roadmap that worker's planner would have named.
 PROGRESS_CHOOSE_CLAIM = "progress-choose"
 PROGRESS_WHOLE_ROUND_CLAIM = "progress"
+PROGRESS_CLAIM_TRIES = 3  # planner runs a round spends on roadmaps that turn out to be taken
 # A roadmap name that can stand in a claim key (scripts/claim.sh require_key, without `/`).
 _PROGRESS_AREA_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
@@ -2929,29 +2950,36 @@ def _progress_plan_and_write(w, opts, acted: bool) -> int | None:
             presumed = json.loads(plan_file.read_text())["roadmap"]
             log(f"progress: a worker holds `{PROGRESS_WHOLE_ROUND_CLAIM}` for its whole round; taking it to be writing {presumed}")
             aside, proc = aside | {presumed}, None
-    aside = sorted(aside)
-    if aside:
-        log(f"progress: set aside this round: {', '.join(aside)}")
-    if proc is None:
-        proc = plan_without(aside)
-    if proc.returncode == EX_NOPROGRESS:
-        scan = rep.record_scan(state, roadmap_dir, reason=((proc.stderr or "").strip().splitlines() or [""])[-1])
-        w.counters.write("progress-err", 0)
-        log(f"progress: {scan['summary']}")
-        if acted:
-            return 0
-        raise NoProgress(f"progress: {scan['summary']}")
-    if proc.returncode != 0:
-        _progress_failed(w)
-        raise Die(_progress_tool_failed(w, "plan", proc))
-    plan = json.loads(plan_file.read_text())
-    rep.record_scan(state, roadmap_dir, reason=plan.get("reason") or "")
-    log(f"progress: {plan.get('reason')}")
-    log(f"progress: {plan['roadmap']} — {len(plan['prs'])} PR(s), {plan['from_sha'][:7]}..{plan['to_sha'][:7]}")
-    area = plan["roadmap"]
-    # A name that cannot be a claim key is written under the choosing claim, held for the whole round.
-    if _PROGRESS_AREA_KEY.fullmatch(area) and w.claims.narrow_global_work(f"{PROGRESS_REPORT_CLAIMS}/{area}") == 1:
-        raise NoProgress(f"progress: another worker is writing {area}'s report; it is set aside next round")
+    # A roadmap that turns out to be another worker's at the exchange (a lease taken since the listing,
+    # or a sibling's local lock, which the listing cannot show) is set aside and the planner asked again.
+    collided = False
+    for _ in range(PROGRESS_CLAIM_TRIES):
+        if aside:
+            log(f"progress: set aside this round: {', '.join(sorted(aside))}")
+        if proc is None:
+            proc = plan_without(sorted(aside))
+        if proc.returncode == EX_NOPROGRESS:
+            scan = rep.record_scan(state, roadmap_dir, reason=((proc.stderr or "").strip().splitlines() or [""])[-1])
+            w.counters.write("progress-err", 0)
+            log(f"progress: {scan['summary']}")
+            if acted or collided:
+                return 0 if acted else None
+            raise NoProgress(f"progress: {scan['summary']}")
+        if proc.returncode != 0:
+            _progress_failed(w)
+            raise Die(_progress_tool_failed(w, "plan", proc))
+        plan = json.loads(plan_file.read_text())
+        rep.record_scan(state, roadmap_dir, reason=plan.get("reason") or "")
+        log(f"progress: {plan.get('reason')}")
+        log(f"progress: {plan['roadmap']} — {len(plan['prs'])} PR(s), {plan['from_sha'][:7]}..{plan['to_sha'][:7]}")
+        area = plan["roadmap"]
+        # A name that cannot be a claim key is written under the choosing claim, held for the whole round.
+        if not _PROGRESS_AREA_KEY.fullmatch(area) or w.claims.narrow_global_work(f"{PROGRESS_REPORT_CLAIMS}/{area}") != 1:
+            break
+        log(f"progress: another worker is writing {area}'s report")
+        aside, proc, collided = aside | {area}, None, True
+    else:
+        return 0 if acted else None
 
     # 2) Ground truth. `facts` refuses a window whose declarations it could not read (a documentation
     #    deploy mid-run, TauCetiProgress#18); that is a failed round, waited out, never an empty report.

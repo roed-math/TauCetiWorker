@@ -59,7 +59,11 @@ if cmd == "plan":
     if mode == "notdue":
         print("not due: no roadmap qualifies yet: 1 have new pull requests", file=sys.stderr)
         sys.exit(75)
-    area = next(a for a in ("A", "B") if a not in [args[i + 1] for i, x in enumerate(args) if x == "--skip-area"])
+    left = [a for a in ("A", "B") if a not in [args[i + 1] for i, x in enumerate(args) if x == "--skip-area"]]
+    if not left:
+        print("not due: no roadmap qualifies yet: every one is set aside", file=sys.stderr)
+        sys.exit(75)
+    area = left[0]
     open(opt("--out"), "w").write(json.dumps({"roadmap": area, "prs": list(range(12)), "from_sha": "a" * 40,
         "to_sha": "d" * 40, "reason": f"{area} has 12 PR(s)", "status_path": f"TauCetiRoadmap/{area}/STATUS.md",
         "progress_path": f"TauCetiRoadmap/{area}/PROGRESS.md"}))
@@ -215,15 +219,23 @@ plan_call = [c for c in calls() if c[0] == "plan"][-1]
 check("a roadmap under another worker's claim is set aside, and the next one is written",
       rc == 0 and plan_call[plan_call.index("--skip-area") + 1] == "A" and claims[-2] == "progress-report/B", (repr(exc), claims[-3:]))
 
-# 8) A is taken after the listing: nothing is written, and it is no failure.
+# 8) A is taken after the listing: it is set aside and the planner asked again.
 live.clear()
 taken.add("A")
 agent_runs.clear()
+drafts[:] = ["good"]
 errs = w.counters.read("progress-err")
 rc, exc = run()
-check("a roadmap claimed while this round was choosing is left to its writer",
-      isinstance(exc, NoProgress) and not agent_runs and w.counters.read("progress-err") == errs
-      and claims[-2:] == ["progress-report/A", "release"], (repr(exc), claims[-3:]))
+plan_call = [c for c in calls() if c[0] == "plan"][-1]
+check("a roadmap claimed while this round was choosing is left to its writer, and the next one is written",
+      rc == 0 and plan_call[plan_call.index("--skip-area") + 1] == "A"
+      and claims[-3:] == ["progress-report/A", "progress-report/B", "release"], (repr(exc), claims[-4:]))
+taken.add("B")
+agent_runs.clear()
+rc, exc = run()
+check("…and with every roadmap taken the round declines without a failure, so other work can run",
+      rc is None and exc is None and not agent_runs and w.counters.read("progress-err") == errs
+      and claims[-3:] == ["progress-report/A", "progress-report/B", "release"], (rc, repr(exc), claims[-4:]))
 taken.clear()
 
 # 9) A worker holds `progress` for its whole round: its choice is planned first, then set aside.
@@ -258,8 +270,8 @@ open_now[:] = list(range(R.MAX_OPEN))
 rc, exc = run()
 check("with MAX_OPEN reports landing nothing is planned, and no claim is taken",
       isinstance(exc, NoProgress) and len(calls()) == before and claims[-1] == "release", (repr(exc), claims[-2:]))
-check("every plan ran under the choosing claim, released after", claims.count("progress-choose") == 12
-      and claims.count("release") == 12 and "progress" not in claims, claims)
+check("every plan ran under the choosing claim, released after", claims.count("progress-choose") == 13
+      and claims.count("release") == 13 and "progress" not in claims, claims)
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} failure(s)")
 sys.exit(1 if fails else 0)
