@@ -2939,17 +2939,18 @@ def _progress_plan_and_write(w, opts, acted: bool) -> int | None:
             *(arg for a in skipped for arg in ("--skip-area", a)), capture=True, env=denv,
         )
 
-    aside = (w.claims.live_under(PROGRESS_REPORT_CLAIMS) or set()) | set(rep.failed_areas(state))
+    being_written = w.claims.live_under(PROGRESS_REPORT_CLAIMS) or set()
+    aside = being_written | set(rep.failed_areas(state))
     proc = None
-    if w.claims.held_elsewhere(PROGRESS_WHOLE_ROUND_CLAIM):
-        # That worker's planner knows nothing of the per-roadmap claims, so its choice is the plan
-        # with only this worker's failures set aside. A guess: the gate lands one of two reports for a
-        # roadmap and retires the other.
+    if rep.LEAVE_TO_OTHERS and rep.whole_round_worker_about(state, w.claims.held_elsewhere(PROGRESS_WHOLE_ROUND_CLAIM)):
+        # Such a worker's planner knows nothing of the per-roadmap claims, so its choices are the
+        # first rows of the table planned with only this worker's failures set aside. A guess: the
+        # gate lands one of two reports for a roadmap and retires the other.
         proc = plan_without(sorted(rep.failed_areas(state)))
         if proc.returncode == 0:
-            presumed = json.loads(plan_file.read_text())["roadmap"]
-            log(f"progress: a worker holds `{PROGRESS_WHOLE_ROUND_CLAIM}` for its whole round; taking it to be writing {presumed}")
-            aside, proc = aside | {presumed}, None
+            left = rep.first_choices(state, being_written, rep.LEAVE_TO_OTHERS) or [json.loads(plan_file.read_text())["roadmap"]]
+            log(f"progress: leaving {', '.join(left)} to workers that hold `{PROGRESS_WHOLE_ROUND_CLAIM}` for a whole round")
+            aside, proc = aside | set(left), None
     # A roadmap that turns out to be another worker's at the exchange (a lease taken since the listing,
     # or a sibling's local lock, which the listing cannot show) is set aside and the planner asked again.
     collided = False

@@ -112,6 +112,7 @@ class Paths:
         self.scan = self.dir / "scan.json"  # what the last plan was made against, and what it found
         self.landing = self.dir / "landing.json"  # our open reports and what has been done for each
         self.failed = self.dir / "failed.json"  # roadmap -> when its report last failed here
+        self.others = self.dir / "whole-round-seen.json"  # when a worker was last seen holding `progress`
         self.probe = state / "cache" / "progress-probe.json"
         # TauCetiProgress's documentation cache, private to this worker and emptied at the start of every
         # plan. The default is one directory in /tmp for every process on the host, kept an hour per
@@ -158,6 +159,30 @@ def record_area_written(state: Path, area: str) -> None:
     recent = _recent_failures(state)
     if recent.pop(area, None) is not None:
         _write(Paths(state).failed, recent)
+
+
+# A worker that holds `progress` from its plan to its pull request reads no per-roadmap claim: it
+# writes the planner's first choice among the roadmaps with no report open. For OTHERS_SEEN_FOR after
+# one is seen, the first LEAVE_TO_OTHERS such choices that nobody is writing are left to those workers.
+LEAVE_TO_OTHERS = max(0, int(os.environ.get("TAUCETI_PROGRESS_LEAVE", "2")))
+OTHERS_SEEN_FOR = 6 * 3600
+
+
+def whole_round_worker_about(state: Path, holding_now: bool) -> bool:
+    path = Paths(state).others
+    if holding_now:
+        _write(path, {"at": _now()})
+        return True
+    at = (_read(path) or {}).get("at")
+    return isinstance(at, int | float) and 0 <= _now() - at < OTHERS_SEEN_FOR
+
+
+def first_choices(state: Path, being_written: set[str], n: int) -> list[str]:
+    """The first `n` roadmaps of the planner's last table, in its order, that qualify and that nobody
+    holds a per-roadmap claim on."""
+    rows = (_read(Paths(state).table) or {}).get("rows")
+    areas = [r.get("area") for r in rows if isinstance(r, dict) and r.get("qualifies")] if isinstance(rows, list) else []
+    return [a for a in areas if isinstance(a, str) and a not in being_written][:n]
 
 
 # ----------------------------------------------------------------------------- when to plan

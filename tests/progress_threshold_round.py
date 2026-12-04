@@ -52,14 +52,15 @@ log = os.environ["FAKE_LOG"]
 open(log, "a").write(json.dumps(args + ["cache=" + os.environ.get("TAUCETI_DOCS_CACHE", "")]) + "\n")
 mode = os.environ.get("FAKE_MODE", "")
 if cmd == "plan":
-    table = {"to_sha": "d" * 40, "rows": [{"area": "A", "prs": 12, "qualifies": mode != "notdue",
-             "qualifies_from": None, "note": "N+T = 15.0 > 10"}], "chosen": None if mode == "notdue" else "A",
-             "next_qualifies_at": "2026-10-01T00:00:00+00:00"}
+    areas = os.environ.get("FAKE_AREAS", "A,B").split(",")
+    left = [a for a in areas if a not in [args[i + 1] for i, x in enumerate(args) if x == "--skip-area"]]
+    table = {"to_sha": "d" * 40, "rows": [{"area": a, "prs": 12, "qualifies": mode != "notdue" and a in left,
+             "qualifies_from": None, "note": "N+T = 15.0 > 10"} for a in areas],
+             "chosen": None if mode == "notdue" else "A", "next_qualifies_at": "2026-10-01T00:00:00+00:00"}
     open(opt("--table"), "w").write(json.dumps(table))
     if mode == "notdue":
         print("not due: no roadmap qualifies yet: 1 have new pull requests", file=sys.stderr)
         sys.exit(75)
-    left = [a for a in ("A", "B") if a not in [args[i + 1] for i, x in enumerate(args) if x == "--skip-area"]]
     if not left:
         print("not due: no roadmap qualifies yet: every one is set aside", file=sys.stderr)
         sys.exit(75)
@@ -238,31 +239,44 @@ check("…and with every roadmap taken the round declines without a failure, so 
       and claims[-3:] == ["progress-report/A", "progress-report/B", "release"], (rc, repr(exc), claims[-4:]))
 taken.clear()
 
-# 9) A worker holds `progress` for its whole round: its choice is planned first, then set aside.
+# 9) A worker holds `progress` for its whole round: its first choices are planned, then left to it.
+def skipped(plan):
+    return [plan[i + 1] for i, x in enumerate(plan) if x == "--skip-area"]
+
+
+def planned():
+    before = len([c for c in calls() if c[0] == "plan"])
+    drafts[:] = ["good"]
+    rc, exc = run()
+    return rc, exc, [skipped(c) for c in calls() if c[0] == "plan"][before:]
+
+
+os.environ["FAKE_AREAS"] = "A,B,C,D"
 whole_round[0] = True
-drafts[:] = ["good"]
-before = len([c for c in calls() if c[0] == "plan"])
-rc, exc = run()
-plans = [c for c in calls() if c[0] == "plan"][before:]
-check("a whole-round `progress` lease does not stop the round, which writes the next roadmap",
-      rc == 0 and len(plans) == 2 and "--skip-area" not in plans[0]
-      and plans[1][plans[1].index("--skip-area") + 1] == "A" and claims[-3:] == ["progress-choose", "progress-report/B", "release"],
+rc, exc, plans = planned()
+check("a whole-round `progress` lease does not stop the round, which leaves that worker its first two choices",
+      rc == 0 and plans == [[], ["A", "B"]] and claims[-3:] == ["progress-choose", "progress-report/C", "release"],
       (repr(exc), plans, claims[-3:]))
 live.add("A")
-drafts[:] = ["good"]
-rc, exc = run()
-plans = [c for c in calls() if c[0] == "plan"][before + 2:]
-check("…and its choice is planned without the per-roadmap claims it cannot see",
-      rc == 0 and "--skip-area" not in plans[0] and plans[1].count("--skip-area") == 1 and claims[-2] == "progress-report/B",
-      (repr(exc), plans))
+rc, exc, plans = planned()
+check("…counted among the roadmaps nobody is writing, and planned without the per-roadmap claims it cannot see",
+      rc == 0 and plans == [[], ["A", "B", "C"]] and claims[-2] == "progress-report/D", (repr(exc), plans, claims[-2]))
 live.clear()
+whole_round[0] = False
+rc, exc, plans = planned()
+check("…and for six hours after it was last seen", rc == 0 and plans == [[], ["A", "B"]], (repr(exc), plans))
+R._write(paths.others, {"at": R._now() - R.OTHERS_SEEN_FOR - 1})
+rc, exc, plans = planned()
+check("…after which the first choice is this worker's again", rc == 0 and plans == [[]] and claims[-2] == "progress-report/A",
+      (repr(exc), plans, claims[-2]))
+whole_round[0] = True
 os.environ["FAKE_MODE"] = "notdue"
-before = len([c for c in calls() if c[0] == "plan"])
-rc, exc = run()
-check("…and with nothing qualifying the one plan is the round's answer",
-      isinstance(exc, NoProgress) and len([c for c in calls() if c[0] == "plan"]) == before + 1, repr(exc))
+rc, exc, plans = planned()
+check("…and with nothing qualifying the one plan is the round's answer", isinstance(exc, NoProgress) and len(plans) == 1, repr(exc))
 os.environ["FAKE_MODE"] = ""
 whole_round[0] = False
+paths.others.unlink()
+os.environ["FAKE_AREAS"] = "A,B"
 
 # 10) MAX_OPEN reports still landing.
 before = len(calls())
@@ -270,8 +284,8 @@ open_now[:] = list(range(R.MAX_OPEN))
 rc, exc = run()
 check("with MAX_OPEN reports landing nothing is planned, and no claim is taken",
       isinstance(exc, NoProgress) and len(calls()) == before and claims[-1] == "release", (repr(exc), claims[-2:]))
-check("every plan ran under the choosing claim, released after", claims.count("progress-choose") == 13
-      and claims.count("release") == 13 and "progress" not in claims, claims)
+check("every plan ran under the choosing claim, released after", claims.count("progress-choose") == 15
+      and claims.count("release") == 15 and "progress" not in claims, claims)
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} failure(s)")
 sys.exit(1 if fails else 0)
