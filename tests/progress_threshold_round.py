@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -109,13 +110,14 @@ def fake_agent(cwd, prompt, profile, logdir):
 
 W.run_agent_host = fake_agent
 claims = []
+choosing = []  # verdicts for the next takes of `progress-choose`; 0 once spent
 live = set()  # roadmaps some other worker holds `progress-report/<roadmap>` on
 whole_round = [False]  # a worker that predates the per-roadmap claims holds the bare `progress` key
 taken = set()  # …and those taken between this round's listing and its exchange of claims
 w = SimpleNamespace(cfg=SimpleNamespace(state=STATE, checkout=TMP / "checkout", logdir=LOGS),
                     counters=Counters(SimpleNamespace(state=STATE)),
                     claims=SimpleNamespace(
-                        begin_global_work=lambda key: claims.append(key) or 0,
+                        begin_global_work=lambda key: claims.append(key) or (choosing.pop(0) if choosing else 0),
                         live_under=lambda prefix: set(live),
                         held_elsewhere=lambda key: key == "progress" and whole_round[0],
                         narrow_global_work=lambda key: claims.append(key) or int(key.split("/")[1] in live | taken),
@@ -278,14 +280,35 @@ whole_round[0] = False
 paths.others.unlink()
 os.environ["FAKE_AREAS"] = "A,B"
 
-# 10) MAX_OPEN reports still landing.
+# 9b) Another worker is choosing: the round asks again until the claim is free, for PROGRESS_CHOOSE_WAIT.
+naps = []
+W.time = SimpleNamespace(time=time.time, monotonic=lambda: sum(naps), sleep=naps.append)
+choosing[:] = [1, 1]
+drafts[:] = ["good"]
+taken_before = claims.count("progress-choose")
+rc, exc = run()
+check("a round that finds another worker choosing waits and then writes",
+      rc == 0 and naps == [W.PROGRESS_CHOOSE_POLL] * 2 and claims.count("progress-choose") == taken_before + 3
+      and claims[-2:] == ["progress-report/A", "release"], (repr(exc), naps, claims[-4:]))
+naps.clear()
+choosing[:] = [1] * 1000
 before = len(calls())
+rc, exc = run()
+check("…and after its whole wait declines without planning or a failure",
+      rc is None and exc is None and len(calls()) == before and sum(naps) == W.PROGRESS_CHOOSE_WAIT and claims[-1] == "progress-choose",
+      (repr(exc), sum(naps), claims[-2:]))
+waited = claims.count("progress-choose") - taken_before
+choosing.clear()
+W.time = time
+
+# 10) MAX_OPEN reports still landing.
+before, taken_before = len(calls()), len(claims)
 open_now[:] = list(range(R.MAX_OPEN))
 rc, exc = run()
 check("with MAX_OPEN reports landing nothing is planned, and no claim is taken",
-      isinstance(exc, NoProgress) and len(calls()) == before and claims[-1] == "release", (repr(exc), claims[-2:]))
-check("every plan ran under the choosing claim, released after", claims.count("progress-choose") == 15
-      and claims.count("release") == 15 and "progress" not in claims, claims)
+      isinstance(exc, NoProgress) and len(calls()) == before and len(claims) == taken_before, (repr(exc), claims[-2:]))
+check("every plan ran under the choosing claim, released after", claims.count("progress-choose") == 15 + waited
+      and claims.count("release") == 16 and "progress" not in claims, claims)
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} failure(s)")
 sys.exit(1 if fails else 0)

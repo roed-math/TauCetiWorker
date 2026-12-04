@@ -2871,6 +2871,10 @@ PROGRESS_REPORT_CLAIMS = "progress-report"
 # aside the roadmap that worker's planner would have named.
 PROGRESS_CHOOSE_CLAIM = "progress-choose"
 PROGRESS_WHOLE_ROUND_CLAIM = "progress"
+# Choosing takes one planner run, a minute or two. A round that finds the claim taken asks again
+# rather than end: ended, it sits out the loop's no-progress backoff, several times the wait.
+PROGRESS_CHOOSE_WAIT = 600
+PROGRESS_CHOOSE_POLL = 20
 PROGRESS_CLAIM_TRIES = 3  # planner runs a round spends on roadmaps that turn out to be taken
 # A roadmap name that can stand in a claim key (scripts/claim.sh require_key, without `/`).
 _PROGRESS_AREA_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -2899,9 +2903,12 @@ def _do_progress_threshold(w, opts) -> int | None:
     # the round exchanges it for `progress-report/<roadmap>` and writes under that, so the next worker
     # chooses meanwhile, among the roadmaps nobody is writing. Seeing reports land above needs no
     # claim, and most rounds end at the plan.
-    if w.claims.begin_global_work(PROGRESS_CHOOSE_CLAIM) == 1:
-        log("progress: another worker is choosing a roadmap — not planning (COOP dedup)")
-        return 0 if acted else None
+    deadline = time.monotonic() + PROGRESS_CHOOSE_WAIT
+    while w.claims.begin_global_work(PROGRESS_CHOOSE_CLAIM) == 1:
+        if time.monotonic() >= deadline:
+            log("progress: other workers have been choosing a roadmap for this round's whole wait — not planning (COOP dedup)")
+            return 0 if acted else None
+        time.sleep(PROGRESS_CHOOSE_POLL)
     try:
         return _progress_plan_and_write(w, opts, acted)
     finally:
