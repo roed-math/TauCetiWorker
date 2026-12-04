@@ -20,7 +20,7 @@
 #   claim.sh release <key>                 # 0 released (or wasn't mine / already gone)
 #   claim.sh holds   <key>                 # 0 I hold it and it's unexpired · 1 otherwise
 #   claim.sh read    <key>                 # print the lease JSON (empty if unclaimed)
-#   claim.sh list    [--full]              # list live claim refs (--full fetches each lease)
+#   claim.sh list    [--full] [prefix]     # list claim refs, under <prefix>/ if given (--full fetches each lease)
 #   claim.sh gc                            # CAS-delete expired claims
 #
 # Env: CLAIM_REPO (REQUIRED: the <owner>/<repo> holding the leases; the worker exports it. There is
@@ -216,10 +216,13 @@ cmd_read() {
 }
 
 cmd_list() {
+    local full="" under=""
+    if [[ "${1:-}" == "--full" ]]; then full=1; shift; fi
+    if [[ -n "${1:-}" ]]; then require_key "$1"; under="$1/"; fi
     require_repo; admit list || return 2; ensure_repo
-    g ls-remote origin "$NS/*" 2>/dev/null | while read -r oid ref; do
+    g ls-remote origin "$NS/$under*" 2>/dev/null | while read -r oid ref; do
         local key="${ref#"$NS"/}"
-        if [[ "${1:-}" == "--full" ]]; then
+        if [[ -n "$full" ]]; then
             printf '%s\t%s\n' "$key" "$(lease_json "$oid" "$ref" | tr -d '\n')"
         else
             printf '%s\t%s\n' "$key" "$oid"

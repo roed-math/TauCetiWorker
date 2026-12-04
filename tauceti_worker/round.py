@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import atexit
 import fcntl
+import json
 import os
 import signal
 import subprocess
@@ -209,7 +210,8 @@ def run_claim_sh(args: list[str], claim_repo: str) -> int:
 class Claims:
     """[COOP] branch claims + the [HARD] push-arbiter env. Mutating tasks take a branch/<pr> claim and
     heartbeat it (dedup only; git-safe-push's branch CAS is the real guarantee); roadmap rounds take an
-    author/<area>/<slug> claim and progress rounds the bare `progress` key, through the same layers. The heartbeat is a
+    author/<area>/<slug> claim and progress rounds `progress-choose` while they choose a roadmap and
+    `progress-report/<roadmap>` while they write, through the same layers. The heartbeat is a
     detached child that dies with the parent via an inherited pipe (EOF when the parent goes, even on
     SIGKILL), never runs the round's cleanup, and never holds the round.lock fd (pass_fds keeps only
     the pipe; the lock fd is non-inheritable + closed by close_fds).
@@ -311,7 +313,7 @@ class Claims:
         return self._begin(f"author/{area}/{slug}", f"target {area}/{slug}")
 
     def begin_global_work(self, key: str) -> int:
-        """Take a claim on a bare key that is not a branch or a target — `progress`, whose decision
+        """Take a claim on a bare key that is not a branch or a target — `progress-choose`, whose decision
         (which roadmap is busiest) is global, so two workers must not be choosing at the same moment.
         Same two layers and the same verdicts as begin_target_work: 0 = ours (local lock, GitHub lease,
         heartbeat, released on cleanup, TAUCETI_CLAIM_HELD exported), 1 = held elsewhere (a sibling on
@@ -319,6 +321,80 @@ class Claims:
         unclaimed). It sets none of the push-arbiter env: there is no branch for git-safe-push to
         arbitrate."""
         return self._begin(key, key)
+
+    def narrow_global_work(self, key: str) -> int:
+        """Exchange the claim this round holds for `key`, taking `key` before the old one is given up,
+        so no moment exists at which this round holds neither. The verdicts are begin_global_work's: on
+        1 (held elsewhere) the old claim is kept as it was; on 0 or 2 the old one is released and `key`
+        is this round's.
+
+        For progress rounds: the claim on `progress-choose` covers only the choice of a roadmap, and the round
+        then narrows to `progress-report/<roadmap>` for the writing, so that the next worker can choose while
+        this one writes."""
+        lease = LocalLease.acquire(key, self._owner())
+        if lease is None:
+            who = holder(key)
+            log(f"{key} held by a sibling on this host{f' ({who})' if who else ''} — skipping (no network)")
+            return 1
+        claim_repo = claims_repo()
+        rc = run_claim_sh(["acquire", key, str(CLAIM_TTL_S)], claim_repo)
+        if rc == 1:
+            lease.release()
+            return 1
+        self.stop_heartbeat()
+        self.release()
+        self.local = lease
+        self._keep(key, claim_repo, rc, key)
+        return rc
+
+    def live_under(self, prefix: str) -> set[str] | None:
+        """The keys under `prefix/` that some worker holds an unexpired lease on, without the prefix; None
+        when the namespace could not be read. This round's own lease is among them."""
+        claim_repo = claims_repo()
+        gate = gate_mod.current()
+        try:
+            adm = gate.admit("list", claim_repo, gate_mod.GIT_READ)
+        except gate_mod.GateRefused as e:
+            log(f"claim list: {e.message()}")
+            return None
+        p = subprocess.run(
+            [CLAIM_SH, "list", "--full", prefix], capture_output=True, text=True,
+            env={**os.environ, "CLAIM_REPO": claim_repo, **adm.child_env()},
+        )
+        gate.record(adm, gate_mod.Outcome.from_process(p))
+        if p.returncode != 0:
+            return None
+        live, now = set(), time.time()
+        for line in p.stdout.splitlines():
+            key, _, lease = line.partition("\t")
+            try:
+                expires = json.loads(lease).get("expires_at")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(expires, int | float) and expires > now and key.startswith(prefix + "/"):
+                live.add(key[len(prefix) + 1:])
+        return live
+
+    def held_elsewhere(self, key: str) -> bool:
+        """Whether another worker holds an unexpired lease on `key`. False when it could not be read."""
+        claim_repo = claims_repo()
+        gate = gate_mod.current()
+        try:
+            adm = gate.admit("read", claim_repo, gate_mod.GIT_READ)
+        except gate_mod.GateRefused as e:
+            log(f"claim read: {e.message()}")
+            return False
+        p = subprocess.run(
+            [CLAIM_SH, "read", key], capture_output=True, text=True,
+            env={**os.environ, "CLAIM_REPO": claim_repo, **adm.child_env()},
+        )
+        gate.record(adm, gate_mod.Outcome.from_process(p))
+        try:
+            lease = json.loads(p.stdout) if p.returncode == 0 and p.stdout.strip() else {}
+            expires = lease.get("expires_at")
+        except (ValueError, AttributeError):
+            return False
+        return isinstance(expires, int | float) and expires > time.time() and lease.get("owner") != self._owner()
 
     def _begin(self, key: str, what: str) -> int:
         if not self._take_local(key, what):

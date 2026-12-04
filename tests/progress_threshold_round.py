@@ -52,16 +52,22 @@ log = os.environ["FAKE_LOG"]
 open(log, "a").write(json.dumps(args + ["cache=" + os.environ.get("TAUCETI_DOCS_CACHE", "")]) + "\n")
 mode = os.environ.get("FAKE_MODE", "")
 if cmd == "plan":
-    table = {"to_sha": "d" * 40, "rows": [{"area": "A", "prs": 12, "qualifies": mode != "notdue",
-             "qualifies_from": None, "note": "N+T = 15.0 > 10"}], "chosen": None if mode == "notdue" else "A",
-             "next_qualifies_at": "2026-10-01T00:00:00+00:00"}
+    areas = os.environ.get("FAKE_AREAS", "A,B").split(",")
+    left = [a for a in areas if a not in [args[i + 1] for i, x in enumerate(args) if x == "--skip-area"]]
+    table = {"to_sha": "d" * 40, "rows": [{"area": a, "prs": 12, "qualifies": mode != "notdue" and a in left,
+             "qualifies_from": None, "note": "N+T = 15.0 > 10"} for a in areas],
+             "chosen": None if mode == "notdue" else "A", "next_qualifies_at": "2026-10-01T00:00:00+00:00"}
     open(opt("--table"), "w").write(json.dumps(table))
     if mode == "notdue":
         print("not due: no roadmap qualifies yet: 1 have new pull requests", file=sys.stderr)
         sys.exit(75)
-    open(opt("--out"), "w").write(json.dumps({"roadmap": "A", "prs": list(range(12)), "from_sha": "a" * 40,
-        "to_sha": "d" * 40, "reason": "A has 12 PR(s)", "status_path": "TauCetiRoadmap/A/STATUS.md",
-        "progress_path": "TauCetiRoadmap/A/PROGRESS.md"}))
+    if not left:
+        print("not due: no roadmap qualifies yet: every one is set aside", file=sys.stderr)
+        sys.exit(75)
+    area = left[0]
+    open(opt("--out"), "w").write(json.dumps({"roadmap": area, "prs": list(range(12)), "from_sha": "a" * 40,
+        "to_sha": "d" * 40, "reason": f"{area} has 12 PR(s)", "status_path": f"TauCetiRoadmap/{area}/STATUS.md",
+        "progress_path": f"TauCetiRoadmap/{area}/PROGRESS.md"}))
 elif cmd == "facts":
     if mode == "factsfail":
         print("facts: the site is redeploying", file=sys.stderr)
@@ -103,10 +109,17 @@ def fake_agent(cwd, prompt, profile, logdir):
 
 W.run_agent_host = fake_agent
 claims = []
+live = set()  # roadmaps some other worker holds `progress-report/<roadmap>` on
+whole_round = [False]  # a worker that predates the per-roadmap claims holds the bare `progress` key
+taken = set()  # …and those taken between this round's listing and its exchange of claims
 w = SimpleNamespace(cfg=SimpleNamespace(state=STATE, checkout=TMP / "checkout", logdir=LOGS),
                     counters=Counters(SimpleNamespace(state=STATE)),
-                    claims=SimpleNamespace(begin_global_work=lambda key: claims.append(key) or 0,
-                                           release=lambda: claims.append("release")))
+                    claims=SimpleNamespace(
+                        begin_global_work=lambda key: claims.append(key) or 0,
+                        live_under=lambda prefix: set(live),
+                        held_elsewhere=lambda key: key == "progress" and whole_round[0],
+                        narrow_global_work=lambda key: claims.append(key) or int(key.split("/")[1] in live | taken),
+                        release=lambda: claims.append("release")))
 opts = SimpleNamespace(work_model="opus", agent_name="claude")
 paths = R.Paths(STATE)
 
@@ -157,6 +170,8 @@ check("a failed check gets exactly one repair pass, told what failed",
 land = json.loads(paths.landing.read_text())
 check("the opened pull request is handed to the shepherd", land["prs"]["777"]["area"] == "A", land)
 check("…and the error streak is reset", w.counters.read("progress-err") == 0)
+check("the round chose under `progress-choose` and wrote under `progress-report/A`, released after",
+      claims[-3:] == ["progress-choose", "progress-report/A", "release"], claims)
 
 # 3) A check that still fails after the repair pass.
 agent_runs.clear()
@@ -173,15 +188,104 @@ rc, exc = run()
 check("a failed extraction is a counted failure and no prose is written",
       isinstance(exc, Die) and w.counters.read("progress-err") == 2 and not agent_runs, repr(exc))
 
-# 5) MAX_OPEN reports still landing.
+# 5) The two failures above were both A's: it is set aside here, and the next roadmap is written.
 os.environ["FAKE_MODE"] = ""
+check("two failures running set the roadmap aside", R.failed_areas(STATE) == ["A"], paths.failed.read_text())
+agent_runs.clear()
+drafts[:] = ["good"]
+rc, exc = run()
+plan_call = [c for c in calls() if c[0] == "plan"][-1]
+check("…so the next round plans without it and writes another",
+      rc == 0 and plan_call[plan_call.index("--skip-area") + 1] == "A" and claims[-2] == "progress-report/B"
+      and json.loads(paths.landing.read_text())["prs"]["777"]["area"] == "B", (repr(exc), plan_call, claims[-3:]))
+real_now = R._now
+R._now = lambda: real_now() + R.AREA_FAIL_COOLDOWN + 1
+check("…until the cooldown is over", R.failed_areas(STATE) == [])
+R._now = real_now
+paths.failed.unlink()
+
+# 6) One failure does not set a roadmap aside, and a written report clears the count.
+drafts[:] = ["bad", "bad"]
+run()
+check("one failure does not set a roadmap aside", R.failed_areas(STATE) == [] and "A" in paths.failed.read_text())
+drafts[:] = ["good"]
+rc, exc = run()
+check("…and a written report clears the count", rc == 0 and "A" not in paths.failed.read_text(), paths.failed.read_text())
+
+# 7) Another worker is writing A: the planner is told, and this round writes B.
+live.add("A")
+drafts[:] = ["good"]
+rc, exc = run()
+plan_call = [c for c in calls() if c[0] == "plan"][-1]
+check("a roadmap under another worker's claim is set aside, and the next one is written",
+      rc == 0 and plan_call[plan_call.index("--skip-area") + 1] == "A" and claims[-2] == "progress-report/B", (repr(exc), claims[-3:]))
+
+# 8) A is taken after the listing: it is set aside and the planner asked again.
+live.clear()
+taken.add("A")
+agent_runs.clear()
+drafts[:] = ["good"]
+errs = w.counters.read("progress-err")
+rc, exc = run()
+plan_call = [c for c in calls() if c[0] == "plan"][-1]
+check("a roadmap claimed while this round was choosing is left to its writer, and the next one is written",
+      rc == 0 and plan_call[plan_call.index("--skip-area") + 1] == "A"
+      and claims[-3:] == ["progress-report/A", "progress-report/B", "release"], (repr(exc), claims[-4:]))
+taken.add("B")
+agent_runs.clear()
+rc, exc = run()
+check("…and with every roadmap taken the round declines without a failure, so other work can run",
+      rc is None and exc is None and not agent_runs and w.counters.read("progress-err") == errs
+      and claims[-3:] == ["progress-report/A", "progress-report/B", "release"], (rc, repr(exc), claims[-4:]))
+taken.clear()
+
+# 9) A worker holds `progress` for its whole round: its first choices are planned, then left to it.
+def skipped(plan):
+    return [plan[i + 1] for i, x in enumerate(plan) if x == "--skip-area"]
+
+
+def planned():
+    before = len([c for c in calls() if c[0] == "plan"])
+    drafts[:] = ["good"]
+    rc, exc = run()
+    return rc, exc, [skipped(c) for c in calls() if c[0] == "plan"][before:]
+
+
+os.environ["FAKE_AREAS"] = "A,B,C,D"
+whole_round[0] = True
+rc, exc, plans = planned()
+check("a whole-round `progress` lease does not stop the round, which leaves that worker its first two choices",
+      rc == 0 and plans == [[], ["A", "B"]] and claims[-3:] == ["progress-choose", "progress-report/C", "release"],
+      (repr(exc), plans, claims[-3:]))
+live.add("A")
+rc, exc, plans = planned()
+check("…counted among the roadmaps nobody is writing, and planned without the per-roadmap claims it cannot see",
+      rc == 0 and plans == [[], ["A", "B", "C"]] and claims[-2] == "progress-report/D", (repr(exc), plans, claims[-2]))
+live.clear()
+whole_round[0] = False
+rc, exc, plans = planned()
+check("…and for six hours after it was last seen", rc == 0 and plans == [[], ["A", "B"]], (repr(exc), plans))
+R._write(paths.others, {"at": R._now() - R.OTHERS_SEEN_FOR - 1})
+rc, exc, plans = planned()
+check("…after which the first choice is this worker's again", rc == 0 and plans == [[]] and claims[-2] == "progress-report/A",
+      (repr(exc), plans, claims[-2]))
+whole_round[0] = True
+os.environ["FAKE_MODE"] = "notdue"
+rc, exc, plans = planned()
+check("…and with nothing qualifying the one plan is the round's answer", isinstance(exc, NoProgress) and len(plans) == 1, repr(exc))
+os.environ["FAKE_MODE"] = ""
+whole_round[0] = False
+paths.others.unlink()
+os.environ["FAKE_AREAS"] = "A,B"
+
+# 10) MAX_OPEN reports still landing.
 before = len(calls())
 open_now[:] = list(range(R.MAX_OPEN))
 rc, exc = run()
 check("with MAX_OPEN reports landing nothing is planned, and no claim is taken",
       isinstance(exc, NoProgress) and len(calls()) == before and claims[-1] == "release", (repr(exc), claims[-2:]))
-check("every plan ran under the progress claim, released after", claims.count("progress") == 4
-      and claims.count("release") == 4, claims)
+check("every plan ran under the choosing claim, released after", claims.count("progress-choose") == 15
+      and claims.count("release") == 15 and "progress" not in claims, claims)
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} failure(s)")
 sys.exit(1 if fails else 0)

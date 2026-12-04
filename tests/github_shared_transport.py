@@ -412,6 +412,27 @@ gh: API rate limit exceeded
             except NoProgress:
                 assert all(values[key] == 3 for key in keys)
 
+        if stage == "progress":
+            # The per-roadmap record is refunded with the counter, down to what it held before.
+            from tauceti_worker import reporting
+
+            failed = reporting.Paths(worker.cfg.state).failed
+            reporting.record_area_failed(worker.cfg.state, "Alpha")
+            earlier = failed.read_text()
+
+            def failed_publication(*args):
+                reporting.record_area_failed(worker.cfg.state, "Alpha")
+                tr.record_block("core", time.time() + 100)
+                return 1
+
+            try:
+                work_units._run_github_stage(stage, failed_publication, worker, None, candidate, None, False)
+                raise AssertionError("expected a quota pause")
+            except NoProgress:
+                assert failed.read_text() == earlier
+                assert reporting.failed_areas(worker.cfg.state) == []
+            failed.unlink()
+
         def delayed_quota_exit(*args, keys=keys):
             for key in keys:
                 values[key] += 1
