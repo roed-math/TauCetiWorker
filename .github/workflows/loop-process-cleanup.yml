@@ -1,0 +1,30 @@
+name: loop process_cleanup
+on:
+  push:
+    branches: [ci-loop/process-cleanup]
+permissions:
+  contents: read
+jobs:
+  loop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {variant: before, runs: 100}
+          - {variant: after, runs: 100}
+          - {variant: before-widened, runs: 20}
+          - {variant: after-widened, runs: 20}
+    name: loop (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      UV_PYTHON: "3.14"
+      VARIANT: ${{ matrix.variant }}
+      RUNS: ${{ matrix.runs }}
+      PAR: "8"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - run: .github/scripts/tools-pin.sh apply
+      - run: python3 .github/loop/prepare.py "$VARIANT"
+      - run: bash .github/loop/run.sh
