@@ -161,19 +161,20 @@ class IdentityHaltTests(unittest.TestCase):
         self.assertEqual(github.pin_github_account("alice", recheck=True), "alice")
         self.assertEqual(self.requests(), 1)
 
-        now = time.time()
-        with patch.object(time, "time", lambda: now + IDENTITY_RECHECK_TTL + 5):
-            self.assertEqual(github.pin_github_account("alice"), "alice")
-            self.assertEqual(self.requests(), 1)
-            self.assertEqual(github.pin_github_account("alice", recheck=True), "alice")
-        self.assertEqual(self.requests(), 2)
-
-        # A worker start and a recheck after a rejection ask GitHub whatever the host has stored.
+        # A recheck after a rejection and a worker start ask GitHub although that answer is still usable.
         self.assertEqual(github.pin_github_account("alice", recheck=True, fresh=True), "alice")
-        self.assertEqual(self.requests(), 3)
+        self.assertEqual(self.requests(), 2)
         for name in ("_TAUCETI_PINNED_GITHUB_ACCOUNT", "GH_TOKEN"):
             os.environ.pop(name, None)
         self.assertEqual(github.pin_github_account("alice", recheck=True), "alice")
+        self.assertEqual(self.requests(), 3)
+
+        # After those two: an answer stored under the advanced clock is unusable once the clock is back.
+        now = time.time()
+        with patch.object(time, "time", lambda: now + IDENTITY_RECHECK_TTL + 5):
+            self.assertEqual(github.pin_github_account("alice"), "alice")
+            self.assertEqual(self.requests(), 3)
+            self.assertEqual(github.pin_github_account("alice", recheck=True), "alice")
         self.assertEqual(self.requests(), 4)
 
         self.enterContext(patch.object(github, "IDENTITY_RECHECK_TTL", 0))
